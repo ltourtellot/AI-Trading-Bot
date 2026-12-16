@@ -1,23 +1,464 @@
-name: Trading Bot
+name: Advanced Paper Trading Bot
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30,47 9 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '7,27,47 10 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '16,46 11-15 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '53 12,15 * * 1-5'
+      timezone: 'America/New_York'
 
 permissions: {}
 
+concurrency:
+  group: paper-trading
+  cancel-in-progress: false
+
 jobs:
-  test:
+  trade:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
 
     steps:
-      - name: Connect to Alpaca
+      - name: Analyze and Trade
         env:
           API_KEY: ${{ secrets.ALPACA_API_KEY }}
           SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+
         run: |
-          curl --fail --silent --show-error \
-            --output /dev/null \
-            -H "APCA-API-KEY-ID: $API_KEY" \
-            -H "APCA-API-SECRET-KEY: $SECRET_KEY" \
-            https://paper-api.alpaca.markets/v2/account
-          echo "Alpaca connected successfully!"
+          python3 - <<'PY'
+          import os
+          import json
+          import math
+          import urllib.request
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          from urllib.parse import urlencode
+
+          PAPER = "https://paper-api.alpaca.markets"
+          DATA = "https://data.alpaca.markets"
+
+          SYMBOLS = [
+              "NVDA", "TSLA", "AAPL", "AMD",
+              "AMZN", "MSFT", "META", "PLTR",
+              "SOFI", "GOOGL", "AVGO",
+              "SPY", "QQQ"
+          ]
+
+          MAX_TRADE = 5000
+          RISK_PER_TRADE = 100
+          DAILY_LOSS_LIMIT = 250
+          MAX_TRADES = 2
+          REWARD_RATIO = 2.0
+
+          headers = {
+              "APCA-API-KEY-ID": os.environ["API_KEY"],
+              "APCA-API-SECRET-KEY": os.environ["SECRET_KEY"],
+              "Content-Type": "application/json"
+          }
+
+          def api(base, path, method="GET", body=None, params=None):
+              url = base + path
+              if params:
+                  url += "?" + urlencode(params)
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(
+                  url, data=data, headers=headers, method=method
+              )
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  raw = r.read()
+                  return json.loads(raw) if raw else None
+
+          def stamp(value):
+              return datetime.fromisoformat(
+                  value.replace("Z", "+00:00")
+              )
+
+          def average(values):
+              return sum(values) / len(values)
+
+          def vwap(bars):
+              volume = sum(b["v"] for b in bars)
+              if volume <= 0:
+                  return 0
+              return sum(
+                  b.get("vw", (b["h"] + b["l"] + b["c"]) / 3)
+                  * b["v"] for b in bars
+              ) / volume
+
+          def atr(bars):
+              ranges = [
+                  max(
+                      b["h"] - b["l"],
+                      abs(b["h"] - a["c"]),
+                      abs(b["l"] - a["c"])
+                  )
+                  for a, b in zip(bars[:-1], bars[1:])
+              ]
+              return average(ranges[-14:])
+
+          def flatten(reason):
+              print("Exit requested:", reason)
+
+              positions = api(PAPER, "/v2/positions")
+              orders = api(PAPER, "/v2/orders",
+                           params={"status": "open", "limit": 500})
+
+              if positions:
+                  if orders and all(
+                      o["side"] == "sell"
+                      and o["type"] == "market"
+                      and o.get("order_class") in (None, "", "simple")
+                      for o in orders
+                  ):
+                      print("Liquidation already pending")
+                      return
+
+                  results = api(
+                      PAPER, "/v2/positions",
+                      method="DELETE",
+                      params={"cancel_orders": "true"}
+                  )
+              elif orders:
+                  results = api(
+                      PAPER, "/v2/orders",
+                      method="DELETE"
+                  )
+              else:
+                  print("Account already flat")
+                  return
+
+              if results and any(
+                  int(r["status"]) >= 400 for r in results
+              ):
+                  raise RuntimeError("Exit rejected. Check Alpaca immediately.")
+
+              print("Exit requests submitted. Verify fills in Alpaca.")
+
+          clock = api(PAPER, "/v2/clock")
+
+          if not clock["is_open"]:
+              print("Market closed. No trading.")
+              raise SystemExit(0)
+
+          now = stamp(clock["timestamp"]).astimezone(
+              ZoneInfo("America/New_York")
+          )
+
+          today = now.date().isoformat()
+          opening = now.replace(
+              hour=9, minute=30, second=0, microsecond=0
+          )
+          opening_end = opening + timedelta(minutes=15)
+          entry_end = opening + timedelta(minutes=90)
+          closing = stamp(clock["next_close"])
+
+          account = api(PAPER, "/v2/account")
+          equity = float(account["equity"])
+          cash = float(account["cash"])
+          pnl = equity - float(account["last_equity"])
+
+          print("Paper account equity:", round(equity, 2))
+          print("Daily P/L:", round(pnl, 2))
+
+          if account["trading_blocked"]:
+              raise RuntimeError("Trading blocked by broker")
+
+          if pnl <= -DAILY_LOSS_LIMIT:
+              flatten("Daily loss threshold reached")
+              raise SystemExit(0)
+
+          if (closing - now).total_seconds() <= 1200:
+              flatten("Approaching market close")
+              raise SystemExit(0)
+
+          orders = api(
+              PAPER, "/v2/orders",
+              params={
+                  "status": "all",
+                  "after": now.replace(
+                      hour=0, minute=0, second=0, microsecond=0
+                  ).isoformat(),
+                  "limit": 500
+              }
+          )
+
+          buys = [
+              o for o in orders
+              if o["side"] == "buy"
+              and o["client_order_id"].startswith("momentum-")
+          ]
+
+          positions = api(PAPER, "/v2/positions")
+          pending = api(
+              PAPER, "/v2/orders",
+              params={"status": "open", "limit": 500}
+          )
+
+          if (positions or pending) and not buys:
+              flatten("Existing or overnight exposure")
+              raise SystemExit(0)
+
+          if any(
+              o["side"] == "buy"
+              and (now - stamp(o["created_at"])).total_seconds() > 120
+              for o in pending
+          ):
+              flatten("Stale entry order")
+              raise SystemExit(0)
+
+          if positions:
+              for p in positions:
+                  protected = any(
+                      o["symbol"] == p["symbol"]
+                      and o["side"] == "sell"
+                      and o["type"] in ("stop", "stop_limit")
+                      for o in pending
+                  )
+                  if not protected or float(p["qty"]) <= 0:
+                      flatten("Unexpected or unprotected position")
+                      raise SystemExit(0)
+
+          if positions or pending:
+              print("Managing existing trade. No new entry.")
+              raise SystemExit(0)
+
+          if any(
+              o["side"] == "sell"
+              and o["type"] == "market"
+              and o.get("order_class") in (None, "", "simple")
+              for o in orders
+          ):
+              print("Liquidation occurred today. Entries disabled.")
+              raise SystemExit(0)
+
+          if len(buys) >= MAX_TRADES:
+              print("Daily trade limit reached")
+              raise SystemExit(0)
+
+          if not opening_end <= now < entry_end:
+              print("Outside entry window")
+              raise SystemExit(0)
+
+          end = now.replace(second=0, microsecond=0)
+
+          response = api(
+              DATA, "/v2/stocks/bars",
+              params={
+                  "symbols": ",".join(SYMBOLS),
+                  "timeframe": "1Min",
+                  "start": opening.isoformat(),
+                  "end": end.isoformat(),
+                  "feed": "iex",
+                  "limit": 10000
+              }
+          )
+
+          if response.get("next_page_token"):
+              raise RuntimeError("Incomplete market data")
+
+          raw_bars = response["bars"]
+
+          quotes = api(
+              DATA, "/v2/stocks/quotes/latest",
+              params={
+                  "symbols": ",".join(SYMBOLS),
+                  "feed": "iex"
+              }
+          )["quotes"]
+
+          def completed_bars(symbol):
+              return sorted(
+                  [
+                      b for b in raw_bars.get(symbol, [])
+                      if opening <= stamp(b["t"]) < end
+                      and b["v"] > 0
+                  ],
+                  key=lambda b: stamp(b["t"])
+              )
+
+          market = completed_bars("SPY")
+
+          if (
+              len(market) < 12
+              or market[-1]["c"] <= vwap(market)
+              or (now - stamp(market[-1]["t"])).total_seconds() > 180
+          ):
+              print("Broad market filter failed")
+              raise SystemExit(0)
+
+          candidates = []
+
+          for symbol in SYMBOLS:
+              bars = completed_bars(symbol)
+
+              if len(bars) < 16:
+                  continue
+
+              if (now - stamp(bars[-1]["t"])).total_seconds() > 180:
+                  continue
+
+              first = [
+                  b for b in bars
+                  if stamp(b["t"]) < opening_end
+              ]
+
+              recent = [
+                  b for b in bars
+                  if stamp(b["t"]) >= end - timedelta(minutes=5)
+              ]
+
+              if len(first) < 10 or len(recent) < 3:
+                  continue
+
+              price = bars[-1]["c"]
+              high = max(b["h"] for b in first)
+
+              baseline = sum(b["v"] for b in first) / 15
+              current_volume = sum(b["v"] for b in recent) / 5
+              acceleration = current_volume / baseline
+
+              dollar_volume = sum(
+                  b["c"] * b["v"] for b in recent
+              )
+
+              momentum = price / first[0]["o"] - 1
+              weighted_price = vwap(bars)
+
+              quote = quotes.get(symbol)
+              if not quote:
+                  continue
+
+              bid = float(quote["bp"])
+              ask = float(quote["ap"])
+
+              if bid <= 0 or ask < bid:
+                  continue
+
+              if abs((now - stamp(quote["t"])).total_seconds()) > 90:
+                  continue
+
+              spread = (ask - bid) / ((ask + bid) / 2)
+
+              if not (
+                  price > high
+                  and ask > high
+                  and price > weighted_price
+                  and momentum > 0.002
+                  and acceleration >= 1.2
+                  and dollar_volume >= 100000
+                  and spread <= 0.002
+                  and ask / high <= 1.012
+              ):
+                  continue
+
+              entry = math.ceil(ask * 1.001 * 100) / 100
+              distance = max(entry * 0.005, atr(bars) * 1.5)
+
+              if distance > entry * 0.02:
+                  continue
+
+              stop = math.floor((entry - distance) * 100) / 100
+              risk = entry - stop
+              target = math.ceil(
+                  (entry + REWARD_RATIO * risk) * 100
+              ) / 100
+
+              remaining_risk = min(
+                  RISK_PER_TRADE,
+                  max(0, DAILY_LOSS_LIMIT + pnl)
+              )
+
+              budget = min(MAX_TRADE, cash, equity * 0.05)
+
+              shares = min(
+                  int(budget / entry),
+                  int(remaining_risk / risk)
+              )
+
+              if shares < 1:
+                  continue
+
+              score = (
+                  min(acceleration, 5) * 25
+                  + min(momentum * 100, 3) * 20
+                  + math.log10(dollar_volume) * 10
+                  - spread * 10000
+              )
+
+              candidates.append({
+                  "symbol": symbol,
+                  "score": score,
+                  "entry": entry,
+                  "stop": stop,
+                  "target": target,
+                  "shares": shares
+              })
+
+          candidates.sort(
+              key=lambda x: x["score"],
+              reverse=True
+          )
+
+          for c in candidates:
+              print(c["symbol"], "Score:", round(c["score"], 2))
+
+          if not candidates:
+              print("WAIT - No qualifying trade")
+              raise SystemExit(0)
+
+          best = None
+
+          for candidate in candidates:
+              asset = api(
+                  PAPER,
+                  "/v2/assets/" + candidate["symbol"]
+              )
+              if asset["tradable"] and asset["status"] == "active":
+                  best = candidate
+                  break
+
+          if best is None:
+              print("No tradable candidates")
+              raise SystemExit(0)
+
+          clock = api(PAPER, "/v2/clock")
+          execution_time = stamp(clock["timestamp"])
+
+          if not clock["is_open"] or execution_time >= entry_end:
+              print("Entry window ended")
+              raise SystemExit(0)
+
+          order = {
+              "symbol": best["symbol"],
+              "qty": str(best["shares"]),
+              "side": "buy",
+              "type": "limit",
+              "limit_price": f'{best["entry"]:.2f}',
+              "time_in_force": "gtc",
+              "order_class": "bracket",
+              "take_profit": {
+                  "limit_price": f'{best["target"]:.2f}'
+              },
+              "stop_loss": {
+                  "stop_price": f'{best["stop"]:.2f}'
+              },
+              "client_order_id": f'momentum-{today}-{len(buys)+1}'
+          }
+
+          result = api(
+              PAPER, "/v2/orders",
+              method="POST", body=order
+          )
+
+          print("PAPER BUY SUBMITTED:", best["symbol"])
+          print("Shares:", best["shares"])
+          print("Entry limit:", best["entry"])
+          print("Stop loss:", best["stop"])
+          print("Profit target:", best["target"])
+          print("Order status:", result["status"])
+          PY
