@@ -1,0 +1,23 @@
+name: Trading Bot
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Connect to Alpaca
+        env:
+          API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          curl --fail --silent --show-error \
+            --output /dev/null \
+            -H "APCA-API-KEY-ID: $API_KEY" \
+            -H "APCA-API-SECRET-KEY: $SECRET_KEY" \
+            https://paper-api.alpaca.markets/v2/account
+          echo "Alpaca connected successfully!"
