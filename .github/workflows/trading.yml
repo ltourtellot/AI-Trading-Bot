@@ -3,13 +3,9 @@ name: Advanced Paper Trading Bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30,47 9 * * 1-5'
+    - cron: '30,37,47,57 9 * * 1-5'
       timezone: 'America/New_York'
-    - cron: '7,27,47 10 * * 1-5'
-      timezone: 'America/New_York'
-    - cron: '16,46 11-15 * * 1-5'
-      timezone: 'America/New_York'
-    - cron: '53 12,15 * * 1-5'
+    - cron: '7,17,27,37,47,57 10-15 * * 1-5'
       timezone: 'America/New_York'
 
 permissions: {}
@@ -34,6 +30,7 @@ jobs:
           import os
           import json
           import math
+          import uuid
           import urllib.request
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
@@ -52,7 +49,6 @@ jobs:
           MAX_TRADE = 5000
           RISK_PER_TRADE = 100
           DAILY_LOSS_LIMIT = 250
-          MAX_TRADES = 2
           REWARD_RATIO = 2.0
 
           headers = {
@@ -65,10 +61,13 @@ jobs:
               url = base + path
               if params:
                   url += "?" + urlencode(params)
+
               data = json.dumps(body).encode() if body is not None else None
+
               req = urllib.request.Request(
                   url, data=data, headers=headers, method=method
               )
+
               with urllib.request.urlopen(req, timeout=15) as r:
                   raw = r.read()
                   return json.loads(raw) if raw else None
@@ -83,10 +82,13 @@ jobs:
 
           def vwap(bars):
               volume = sum(b["v"] for b in bars)
+
               if volume <= 0:
                   return 0
+
               return sum(
-                  b.get("vw", (b["h"] + b["l"] + b["c"]) / 3)
+                  (b.get("vw") or
+                   (b["h"] + b["l"] + b["c"]) / 3)
                   * b["v"] for b in bars
               ) / volume
 
@@ -99,45 +101,62 @@ jobs:
                   )
                   for a, b in zip(bars[:-1], bars[1:])
               ]
+
               return average(ranges[-14:])
+
+          def open_orders():
+              return api(
+                  PAPER, "/v2/orders",
+                  params={
+                      "status": "open",
+                      "limit": 500,
+                      "nested": "false"
+                  }
+              )
+
+          def liquidation_pending(orders):
+              return bool(orders) and all(
+                  o["side"] == "sell"
+                  and o["type"] == "market"
+                  and o.get("order_class") in (None, "", "simple")
+                  for o in orders
+              )
 
           def flatten(reason):
               print("Exit requested:", reason)
 
               positions = api(PAPER, "/v2/positions")
-              orders = api(PAPER, "/v2/orders",
-                           params={"status": "open", "limit": 500})
+              orders = open_orders()
+
+              if positions and liquidation_pending(orders):
+                  print("Liquidation already pending")
+                  return
 
               if positions:
-                  if orders and all(
-                      o["side"] == "sell"
-                      and o["type"] == "market"
-                      and o.get("order_class") in (None, "", "simple")
-                      for o in orders
-                  ):
-                      print("Liquidation already pending")
-                      return
-
                   results = api(
                       PAPER, "/v2/positions",
                       method="DELETE",
                       params={"cancel_orders": "true"}
                   )
+
               elif orders:
                   results = api(
                       PAPER, "/v2/orders",
                       method="DELETE"
                   )
+
               else:
                   print("Account already flat")
                   return
 
-              if results and any(
-                  int(r["status"]) >= 400 for r in results
-              ):
-                  raise RuntimeError("Exit rejected. Check Alpaca immediately.")
+              if isinstance(results, list):
+                  for result in results:
+                      if int(result.get("status", 200)) >= 400:
+                          raise RuntimeError(
+                              "Exit rejected. Check Alpaca."
+                          )
 
-              print("Exit requests submitted. Verify fills in Alpaca.")
+              print("Exit requests submitted. Verify fills.")
 
           clock = api(PAPER, "/v2/clock")
 
@@ -150,20 +169,26 @@ jobs:
           )
 
           today = now.date().isoformat()
+
           opening = now.replace(
               hour=9, minute=30, second=0, microsecond=0
           )
+
           opening_end = opening + timedelta(minutes=15)
-          entry_end = opening + timedelta(minutes=90)
+
           closing = stamp(clock["next_close"])
 
+          entry_end = closing - timedelta(minutes=30)
+
           account = api(PAPER, "/v2/account")
+
           equity = float(account["equity"])
           cash = float(account["cash"])
           pnl = equity - float(account["last_equity"])
 
           print("Paper account equity:", round(equity, 2))
           print("Daily P/L:", round(pnl, 2))
+          print("Market time:", now.isoformat())
 
           if account["trading_blocked"]:
               raise RuntimeError("Trading blocked by broker")
@@ -193,11 +218,14 @@ jobs:
               and o["client_order_id"].startswith("momentum-")
           ]
 
+          print("Today's submitted entries:", len(buys))
+
           positions = api(PAPER, "/v2/positions")
-          pending = api(
-              PAPER, "/v2/orders",
-              params={"status": "open", "limit": 500}
-          )
+          pending = open_orders()
+
+          if liquidation_pending(pending):
+              print("Liquidation pending")
+              raise SystemExit(0)
 
           if (positions or pending) and not buys:
               flatten("Existing or overnight exposure")
@@ -217,14 +245,19 @@ jobs:
                       o["symbol"] == p["symbol"]
                       and o["side"] == "sell"
                       and o["type"] in ("stop", "stop_limit")
+                      and o["status"] in (
+                          "new", "accepted", "pending_new",
+                          "partially_filled"
+                      )
                       for o in pending
                   )
+
                   if not protected or float(p["qty"]) <= 0:
                       flatten("Unexpected or unprotected position")
                       raise SystemExit(0)
 
           if positions or pending:
-              print("Managing existing trade. No new entry.")
+              print("Managing existing trade")
               raise SystemExit(0)
 
           if any(
@@ -233,11 +266,8 @@ jobs:
               and o.get("order_class") in (None, "", "simple")
               for o in orders
           ):
-              print("Liquidation occurred today. Entries disabled.")
-              raise SystemExit(0)
-
-          if len(buys) >= MAX_TRADES:
-              print("Daily trade limit reached")
+              print("Safety liquidation occurred today")
+              print("New entries disabled")
               raise SystemExit(0)
 
           if not opening_end <= now < entry_end:
@@ -245,6 +275,8 @@ jobs:
               raise SystemExit(0)
 
           end = now.replace(second=0, microsecond=0)
+
+          print("Scanning", len(SYMBOLS), "stocks")
 
           response = api(
               DATA, "/v2/stocks/bars",
@@ -288,28 +320,39 @@ jobs:
               or market[-1]["c"] <= vwap(market)
               or (now - stamp(market[-1]["t"])).total_seconds() > 180
           ):
-              print("Broad market filter failed")
+              print("WAIT - Broad market filter failed")
               raise SystemExit(0)
 
           candidates = []
 
           for symbol in SYMBOLS:
+
               bars = completed_bars(symbol)
 
+              print("Analyzing:", symbol)
+
               if len(bars) < 16:
+                  print("Insufficient data")
                   continue
 
               if (now - stamp(bars[-1]["t"])).total_seconds() > 180:
+                  print("Stale market data")
                   continue
+
+              baseline_start = max(
+                  opening, end - timedelta(minutes=20)
+              )
+
+              baseline_end = end - timedelta(minutes=5)
 
               first = [
                   b for b in bars
-                  if stamp(b["t"]) < opening_end
+                  if baseline_start <= stamp(b["t"]) < baseline_end
               ]
 
               recent = [
                   b for b in bars
-                  if stamp(b["t"]) >= end - timedelta(minutes=5)
+                  if stamp(b["t"]) >= baseline_end
               ]
 
               if len(first) < 10 or len(recent) < 3:
@@ -318,8 +361,18 @@ jobs:
               price = bars[-1]["c"]
               high = max(b["h"] for b in first)
 
-              baseline = sum(b["v"] for b in first) / 15
-              current_volume = sum(b["v"] for b in recent) / 5
+              baseline_minutes = (
+                  baseline_end - baseline_start
+              ).total_seconds() / 60
+
+              baseline = sum(
+                  b["v"] for b in first
+              ) / baseline_minutes
+
+              current_volume = sum(
+                  b["v"] for b in recent
+              ) / 5
+
               acceleration = current_volume / baseline
 
               dollar_volume = sum(
@@ -327,9 +380,83 @@ jobs:
               )
 
               momentum = price / first[0]["o"] - 1
+
               weighted_price = vwap(bars)
 
+              a, b, c = bars[-3:]
+
+              body = abs(c["c"] - c["o"])
+              candle_range = c["h"] - c["l"]
+              lower_wick = min(c["o"], c["c"]) - c["l"]
+              upper_wick = c["h"] - max(c["o"], c["c"])
+
+              consecutive = all(
+                  (stamp(y["t"]) - stamp(x["t"])).total_seconds() == 60
+                  for x, y in [(a, b), (b, c)]
+              )
+
+              engulfing = (
+                  consecutive
+                  and b["c"] < b["o"]
+                  and c["c"] > c["o"]
+                  and c["o"] <= b["c"]
+                  and c["c"] >= b["o"]
+              )
+
+              hammer = (
+                  consecutive
+                  and candle_range > 0
+                  and 0 < body <= candle_range * 0.35
+                  and lower_wick >= body * 2
+                  and upper_wick <= body
+                  and c["c"] > c["o"]
+              )
+
+              morning_star = (
+                  consecutive
+                  and a["c"] < a["o"]
+                  and abs(b["c"] - b["o"]) <
+                  abs(a["c"] - a["o"]) * 0.4
+                  and c["c"] > c["o"]
+                  and c["c"] > (a["o"] + a["c"]) / 2
+              )
+
+              breakout = price > high
+
+              three_white_soldiers = (
+                  consecutive
+                  and all(
+                      x["c"] > x["o"]
+                      for x in [a, b, c]
+                  )
+                  and a["c"] < b["c"] < c["c"]
+                  and a["o"] <= b["o"] <= a["c"]
+                  and b["o"] <= c["o"] <= b["c"]
+                  and all(
+                      x["h"] - x["c"] <=
+                      abs(x["c"] - x["o"]) * 0.5
+                      for x in [a, b, c]
+                  )
+              )
+
+              patterns = [
+                  name for name, detected in [
+                      ("Bullish engulfing", engulfing),
+                      ("Hammer", hammer),
+                      ("Morning star", morning_star),
+                      ("Resistance breakout", breakout),
+                      ("Three white soldiers", three_white_soldiers)
+                  ] if detected
+              ]
+
+              if not patterns:
+                  print("No qualifying candle pattern")
+                  continue
+
+              print("Detected patterns:", ", ".join(patterns))
+
               quote = quotes.get(symbol)
+
               if not quote:
                   continue
 
@@ -345,25 +472,37 @@ jobs:
               spread = (ask - bid) / ((ask + bid) / 2)
 
               if not (
-                  price > high
-                  and ask > high
-                  and price > weighted_price
+                  price > weighted_price
                   and momentum > 0.002
                   and acceleration >= 1.2
                   and dollar_volume >= 100000
                   and spread <= 0.002
-                  and ask / high <= 1.012
+                  and abs(ask / price - 1) <= 0.005
               ):
+                  print("Pattern failed confirmation filters")
                   continue
 
-              entry = math.ceil(ask * 1.001 * 100) / 100
-              distance = max(entry * 0.005, atr(bars) * 1.5)
+              entry = math.ceil(
+                  ask * 1.001 * 100
+              ) / 100
+
+              distance = max(
+                  entry * 0.005,
+                  atr(bars) * 1.5
+              )
 
               if distance > entry * 0.02:
                   continue
 
-              stop = math.floor((entry - distance) * 100) / 100
+              stop = math.floor(
+                  (entry - distance) * 100
+              ) / 100
+
+              if stop <= 0:
+                  continue
+
               risk = entry - stop
+
               target = math.ceil(
                   (entry + REWARD_RATIO * risk) * 100
               ) / 100
@@ -373,7 +512,11 @@ jobs:
                   max(0, DAILY_LOSS_LIMIT + pnl)
               )
 
-              budget = min(MAX_TRADE, cash, equity * 0.05)
+              budget = min(
+                  MAX_TRADE,
+                  cash,
+                  equity * 0.05
+              )
 
               shares = min(
                   int(budget / entry),
@@ -387,6 +530,7 @@ jobs:
                   min(acceleration, 5) * 25
                   + min(momentum * 100, 3) * 20
                   + math.log10(dollar_volume) * 10
+                  + len(patterns) * 5
                   - spread * 10000
               )
 
@@ -396,7 +540,8 @@ jobs:
                   "entry": entry,
                   "stop": stop,
                   "target": target,
-                  "shares": shares
+                  "shares": shares,
+                  "patterns": patterns
               })
 
           candidates.sort(
@@ -404,8 +549,14 @@ jobs:
               reverse=True
           )
 
-          for c in candidates:
-              print(c["symbol"], "Score:", round(c["score"], 2))
+          print("Qualified candidates:", len(candidates))
+
+          for candidate in candidates:
+              print(
+                  candidate["symbol"],
+                  "Score:",
+                  round(candidate["score"], 2)
+              )
 
           if not candidates:
               print("WAIT - No qualifying trade")
@@ -418,6 +569,7 @@ jobs:
                   PAPER,
                   "/v2/assets/" + candidate["symbol"]
               )
+
               if asset["tradable"] and asset["status"] == "active":
                   best = candidate
                   break
@@ -427,10 +579,40 @@ jobs:
               raise SystemExit(0)
 
           clock = api(PAPER, "/v2/clock")
+
           execution_time = stamp(clock["timestamp"])
 
           if not clock["is_open"] or execution_time >= entry_end:
               print("Entry window ended")
+              raise SystemExit(0)
+
+          if (execution_time - now).total_seconds() > 90:
+              print("Signal expired before execution")
+              raise SystemExit(0)
+
+          if open_orders() or api(PAPER, "/v2/positions"):
+              print("Existing exposure detected")
+              raise SystemExit(0)
+
+          fresh_account = api(PAPER, "/v2/account")
+
+          fresh_pnl = (
+              float(fresh_account["equity"])
+              - float(fresh_account["last_equity"])
+          )
+
+          planned_risk = (
+              best["entry"] - best["stop"]
+          ) * best["shares"]
+
+          if (
+              fresh_account["trading_blocked"]
+              or fresh_pnl <= -DAILY_LOSS_LIMIT
+              or planned_risk > DAILY_LOSS_LIMIT + fresh_pnl
+              or float(fresh_account["cash"]) <
+                 best["entry"] * best["shares"]
+          ):
+              print("Final risk check failed")
               raise SystemExit(0)
 
           order = {
@@ -447,18 +629,22 @@ jobs:
               "stop_loss": {
                   "stop_price": f'{best["stop"]:.2f}'
               },
-              "client_order_id": f'momentum-{today}-{len(buys)+1}'
+              "client_order_id":
+                  f'momentum-{today}-{uuid.uuid4().hex[:12]}'
           }
 
           result = api(
               PAPER, "/v2/orders",
-              method="POST", body=order
+              method="POST",
+              body=order
           )
 
           print("PAPER BUY SUBMITTED:", best["symbol"])
+          print("Patterns:", ", ".join(best["patterns"]))
           print("Shares:", best["shares"])
-          print("Entry limit:", best["entry"])
+          print("Entry:", best["entry"])
           print("Stop loss:", best["stop"])
           print("Profit target:", best["target"])
+          print("Planned risk:", round(planned_risk, 2))
           print("Order status:", result["status"])
           PY
