@@ -1,4 +1,4 @@
-name: Options Paper Lab
+name: Automated Options Paper Lab
 on:
   workflow_dispatch:
     inputs:
@@ -6,6 +6,11 @@ on:
         description: 'Enable simulated orders for this manual run (default scan only)'
         type: boolean
         default: false
+  schedule:
+    - cron: '30,41,51 9 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '1,11,21,31,41,51 10-15 * * 1-5'
+      timezone: 'America/New_York'
 permissions: {}
 concurrency:
   group: paper-trading
@@ -19,7 +24,7 @@ jobs:
         env:
           API_KEY: ${{ secrets.ALPACA_API_KEY }}
           SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
-          PLACE_ORDERS: ${{ inputs.place_orders }}
+          PLACE_ORDERS: ${{ github.event_name == 'schedule' || inputs.place_orders == true }}
         run: |
           python3 - <<'PYCODE'
           import os, json, math, uuid, re
@@ -27,6 +32,7 @@ jobs:
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
           from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
           from urllib.parse import urlencode
 
           PAPER = 'https://paper-api.alpaca.markets'
@@ -42,11 +48,41 @@ jobs:
           PREFIX = 'optbot-'
           report = []
 
-          def api(base, path, params=None, body=None):
+          def api(base, path, params=None, body=None, method=None):
+              method = method or ('POST' if body is not None else 'GET')
+              if method != 'GET' and (base != PAPER or not SEND):
+                  raise RuntimeError('Write blocked: paper-only order mode required')
               url = base + path + ('?' + urlencode(params) if params else '')
-              req = Request(url, headers=HEADERS, data=json.dumps(body).encode() if body is not None else None)
-              with urlopen(req, timeout=15) as r:
-                  return json.load(r)
+              req = Request(url, headers=HEADERS, method=method, data=json.dumps(body).encode() if body is not None else None)
+              try:
+                  with urlopen(req, timeout=15) as r:
+                      raw = r.read()
+                      return json.loads(raw) if raw else None
+              except HTTPError as exc:
+                  # Do not log headers, keys or raw account responses.
+                  raise RuntimeError(f'Alpaca {method} {path} returned HTTP {exc.code}') from None
+
+
+          def bot_owned_position(position, orders):
+              # Require a single standard-contract option, with an unambiguous bot entry.
+              if position.get('asset_class') != 'us_option' or float(position['qty']) != 1:
+                  return None
+              fills = [o for o in orders if o['symbol'] == position['symbol'] and float(o.get('filled_qty') or 0) > 0]
+              if not fills or any(not o.get('client_order_id','').startswith(PREFIX) for o in fills):
+                  return None
+              lots = sum((1 if o['side']=='buy' else -1) * float(o['filled_qty']) for o in fills)
+              buys = [o for o in fills if o['side']=='buy' and o.get('filled_at') and any(o['client_order_id'].startswith(PREFIX+s+'-') for s in STRATEGIES)]
+              if lots != 1 or not buys:
+                  return None
+              return max(buys, key=lambda o: stamp(o['filled_at']))
+
+
+          def cancel_entry(order):
+              if SEND:
+                  api(PAPER, '/v2/orders/' + order['id'], method='DELETE')
+                  note('Stale/late paper entry cancellation requested. Check final order status.')
+              else:
+                  note('SCAN ONLY: would cancel stale/late entry.')
 
           def stamp(s):
               return datetime.fromisoformat(s.replace('Z', '+00:00'))
@@ -121,7 +157,7 @@ jobs:
               account=api(PAPER,'/v2/account')
               pnl=float(account['equity'])-float(account['last_equity'])
               note(f'Account equity: ${float(account["equity"]):,.2f}; daily account change: ${pnl:,.2f}')
-              note('Mode: '+('manual paper orders enabled' if SEND else 'scan only'))
+              note('Mode: '+('paper orders enabled' if SEND else 'scan only'))
               orders=api(PAPER,'/v2/orders',{'status':'all','limit':500,'after':now.replace(hour=0,minute=0,second=0,microsecond=0).isoformat()})
               if len(orders)>=500: raise RuntimeError('Order history may be incomplete; stopping.')
               dashboard(orders)
@@ -130,15 +166,26 @@ jobs:
               close=stamp(clock['next_close']); mins=(close-now).total_seconds()/60
               positions=api(PAPER,'/v2/positions'); pending=api(PAPER,'/v2/orders',{'status':'open','limit':500})
               if pending:
-                  note('Open orders exist. Review or cancel them manually in Alpaca before another test.'); return
+                  if any(not o.get('client_order_id','').startswith(PREFIX) for o in pending):
+                      note('Non-bot open orders exist. No action; review Alpaca.'); return
+                  for o in pending:
+                      if o['side']=='buy' and (mins<=60 or pnl<=-DAILY_LOSS or (now-stamp(o['created_at'])).total_seconds()>=120):
+                          cancel_entry(o)
+                  note('Waiting for pending orders to settle. Verify any outstanding exits in Alpaca.'); return
               if positions:
-                  owned={o['symbol'] for o in orders if o.get('client_order_id','').startswith(PREFIX) and o['side']=='buy' and o.get('status')=='filled'}
-                  if len(positions)!=1 or positions[0]['symbol'] not in owned or float(positions[0]['qty'])!=1:
-                      note('Unrecognized or overnight exposure. No action. Review positions manually.'); return
-                  p=positions[0]; r=float(p['unrealized_plpc']); note(f'Open bot position: {p["symbol"]}; return {r:.1%}')
-                  if r<=-.20 or r>=.40 or pnl<=-DAILY_LOSS or mins<=30:
+                  if len(positions)!=1:
+                      note('Unexpected positions. No new trade; review Alpaca.'); return
+                  history=api(PAPER,'/v2/orders',{'status':'all','limit':500,'after':(now-timedelta(days=7)).isoformat()})
+                  p=positions[0]
+                  owned=bot_owned_position(p,history) if len(history)<500 else None
+                  if not owned:
+                      note('Unrecognized position. No new trade; review Alpaca.'); return
+                  r=float(p['unrealized_plpc']); note(f'Open bot position: {p["symbol"]}; return {r:.1%}')
+                  overnight=stamp(owned['filled_at']).astimezone(NY).date()!=now.date()
+                  if r<=-.20 or r>=.40 or pnl<=-DAILY_LOSS or mins<=30 or overnight:
+                      note('Exit signal: stop, target, daily loss, approaching close or overnight position.')
                       submit(p['symbol'],'sell','exit')
-                  else: note('HOLD. Manual monitoring required; no broker-hosted protective order.')
+                  else: note('HOLD. Risk checked at each run, not continuously; no broker-hosted protective order.')
                   return
               if account['trading_blocked'] or int(account.get('options_trading_level') or 0)<2:
                   note('Account not eligible for long option orders.'); return
@@ -169,13 +216,13 @@ jobs:
                       if limit*100>available or limit<=0: continue
                       delta=abs(float((snapshot.get('greeks') or {}).get('delta') or 0))
                       if not .25<=delta<=.65: continue
-                      choices.append((abs(delta-.45),contract,limit))
-                  for _,contract,limit in sorted(choices):
+                      choices.append((abs(delta-.45),contract,limit,q['t']))
+                  for _,contract,limit,quote_time in sorted(choices):
                       details=api(PAPER,'/v2/options/contracts/'+contract)
                       if not (details.get('tradable') and details.get('status')=='active' and details.get('root_symbol')==sym and details.get('expiration_date')==expiry and details.get('type')==side and str(details.get('size'))=='100' and float(details.get('multiplier') or 100)==100): continue
                       note(f'Selected {contract}, {strategy}; indicative limit ${limit:.2f}, maximum premium ${limit*100:.2f}')
                       fresh=api(PAPER,'/v2/clock'); t=stamp(fresh['timestamp'])
-                      if not fresh['is_open'] or (stamp(fresh['next_close'])-t).total_seconds()<=3600 or (t-now).total_seconds()>90:
+                      if not fresh['is_open'] or (stamp(fresh['next_close'])-t).total_seconds()<=3600 or (t-now).total_seconds()>90 or abs((t-stamp(quote_time)).total_seconds())>120:
                           note('Signal expired or entry window closed'); return
                       if api(PAPER,'/v2/positions') or api(PAPER,'/v2/orders',{'status':'open','limit':500}):
                           note('Exposure changed; stopping'); return
@@ -187,6 +234,8 @@ jobs:
 
           if __name__=='__main__':
               try: main()
+              except Exception as exc:
+                  note('ERROR: '+str(exc)); raise
               finally:
                   with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
                       f.write('# Alpaca options paper test\n\n'+'\n\n'.join(report[:3])+'\n\n'+'\n'.join(report[3:])+'\n')
