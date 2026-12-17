@@ -1,4 +1,4 @@
-name: Automated Options Paper Lab
+name: QQQ Noise Band Paper Bot
 on:
   workflow_dispatch:
     inputs:
@@ -7,9 +7,11 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: '30,41,51 9 * * 1-5'
+    - cron: '31,41,51 9 * * 1-5'
       timezone: 'America/New_York'
     - cron: '1,11,21,31,41,51 10-15 * * 1-5'
+      timezone: 'America/New_York'
+    - cron: '45,56 12,15 * * 1-5'
       timezone: 'America/New_York'
 permissions: {}
 concurrency:
@@ -41,11 +43,17 @@ jobs:
           SEND = os.environ.get('PLACE_ORDERS', 'false').lower() == 'true'
           MAX_PREMIUM = 200
           DAILY_LOSS = 250
-          HEADERS = {'APCA-API-KEY-ID': os.environ['API_KEY'],
-                     'APCA-API-SECRET-KEY': os.environ['SECRET_KEY'],
+          HEADERS = {'APCA-API-KEY-ID': os.environ.get('API_KEY',''),
+                     'APCA-API-SECRET-KEY': os.environ.get('SECRET_KEY',''),
                      'Content-Type': 'application/json'}
-          STRATEGIES = ('QQQ-breakout','QQQ-trend','SPY-trend','SPY-reversal','IWM-breakout')
+          STRATEGIES = ('QQQ-breakout','QQQ-trend','SPY-trend','SPY-reversal','IWM-breakout','QQQ-noise-band')
           PREFIX = 'optbot-'
+          STRATEGY = 'QQQ-noise-band'
+          LOOKBACK = 20
+          RANGE_BUFFER = .001  # 0.10%: video did not specify exact buffer
+          TRAIL_ACTIVATION = .0025  # 0.25% QQQ favorable move before retracement protection
+          TRAIL_GIVEBACK = .50
+          HARD_OPTION_STOP = -.20  # retain existing paper risk guard, not claimed in video
           report = []
 
           def api(base, path, params=None, body=None, method=None):
@@ -91,34 +99,92 @@ jobs:
               print(s)
               report.append(str(s))
 
-          def signals(bars, symbol):
-              if len(bars) < 20:
-                  return []
-              last, prev = bars[-1], bars[-2]
-              price = last['c']
-              earlier = bars[-16:-1]
-              volume = sum(b['v'] for b in bars)
-              if volume <= 0 or price <= 0:
-                  return []
-              vwap = sum((b.get('vw') or b['c'])*b['v'] for b in bars)/volume
-              base = sum(b['v'] for b in earlier)/len(earlier)
-              if base <= 0:
-                  return []
-              rel = last['v']/base
-              fast = sum(b['c'] for b in bars[-5:])/5
-              slow = sum(b['c'] for b in bars[-20:])/20
+          def day_time(day, hhmm):
+              return datetime.fromisoformat(f'{day}T{hhmm}:00').replace(tzinfo=NY)
+
+
+          def session_calendar(now):
+              rows = api(PAPER, '/v2/calendar', {'start': (now.date()-timedelta(days=60)).isoformat(), 'end': (now.date()+timedelta(days=14)).isoformat()})
+              today = now.date().isoformat()
+              rows = sorted(rows, key=lambda r:r['date'])
+              past = [r for r in rows if r['date'] < today and r['open']=='09:30' and r['close']=='16:00'][-LOOKBACK:]
+              current = next((r for r in rows if r['date']==today), None)
+              next_day = next((r['date'] for r in rows if r['date']>today), None)
+              return past, current, next_day
+
+
+          def stock_bars(start, end, timeframe):
+              params = {'symbols':'QQQ','timeframe':timeframe,'start':start.isoformat(),'end':end.isoformat(),'feed':'iex','adjustment':'split','limit':10000}
               out = []
-              for side, d in [('call',1),('put',-1)]:
-                  trend = d*(fast-slow)/price > .0004 and d*(price-vwap)>0 and rel>=1.1 and d*(price-prev['c'])>0
-                  breakout = (price > max(b['h'] for b in earlier) if d==1 else price < min(b['l'] for b in earlier)) and rel>=1.3 and d*(price-vwap)>0
-                  engulf = d*(last['c']-last['o'])>0 and d*(prev['c']-prev['o'])<0 and min(last['o'],last['c'])<=min(prev['o'],prev['c']) and max(last['o'],last['c'])>=max(prev['o'],prev['c'])
-                  reversal = engulf and d*(prev['c']-bars[-6]['c'])<0 and rel>=1.2
-                  score = min(rel,5)+abs(fast-slow)/price*1000
-                  for kind, yes in [('breakout',breakout),('trend',trend),('reversal',reversal)]:
-                      name=f'{symbol}-{kind}'
-                      if name in STRATEGIES and yes:
-                          out.append((score, name, side, symbol, price))
-              return out
+              seen = set()
+              for _ in range(8):
+                  page = api(DATA,'/v2/stocks/bars',params)
+                  out.extend(page.get('bars',{}).get('QQQ',[]))
+                  token = page.get('next_page_token')
+                  if not token:
+                      return sorted({b['t']:b for b in out if b.get('v',0)>0}.values(),key=lambda b:stamp(b['t']))
+                  if token in seen: raise RuntimeError('Repeated bar page')
+                  seen.add(token); params['page_token']=token
+              raise RuntimeError('Historical bars incomplete')
+
+
+          def rows_between(bars, start, end):
+              return [b for b in bars if start <= stamp(b['t']) < end]
+
+
+          def checkpoint(now):
+              return now.replace(minute=(now.minute//10)*10,second=0,microsecond=0)
+
+
+          def calculate_signal(today_bars, past_bars, sessions, opening, mark):
+              """Use only completed bars as of mark. 20 prior full regular sessions, same ten-minute clock slot."""
+              minutes=int((mark-opening).total_seconds()/60)
+              today=rows_between(today_bars,opening,mark)
+              opening_range=rows_between(today,opening,opening+timedelta(minutes=15))
+              if (minutes<30 or minutes%10 or len(today)<math.ceil(minutes*.85) or len(opening_range)<13
+                      or not today or stamp(today[0]['t'])!=opening or stamp(today[-1]['t'])!=mark-timedelta(minutes=1)):
+                  return None
+              if len(sessions)!=LOOKBACK: return None
+              prior_by_time={stamp(b['t']):b for b in past_bars}
+              changes=[]
+              for session in sessions:
+                  first=day_time(session['date'],session['open'])
+                  target=first+timedelta(minutes=minutes-10)
+                  # A 10-minute bar represents [timestamp, timestamp+10 min). No lookahead.
+                  a=prior_by_time.get(first); b=prior_by_time.get(target)
+                  if not a or not b or float(a['o'])<=0 or float(b['c'])<=0: return None
+                  changes.append(abs(float(b['c'])/float(a['o'])-1))
+              sigma=sum(changes)/LOOKBACK
+              open_price=float(today[0]['o'])
+              if sigma<=0 or sigma>=.25 or open_price<=0: return None
+              upper=open_price*(1+sigma); lower=open_price*(1-sigma)
+              high=max(float(b['h']) for b in opening_range); low=min(float(b['l']) for b in opening_range)
+              high_buffer=high*(1+RANGE_BUFFER); low_buffer=low*(1-RANGE_BUFFER)
+              vol=sum(float(b['v']) for b in today)
+              if vol<=0:return None
+              vwap=sum(float(b.get('vw') or b['c'])*float(b['v']) for b in today)/vol
+              price=float(today[-1]['c'])
+              bullish=(price>high_buffer,price>upper,price>vwap)
+              bearish=(price<low_buffer,price<lower,price<vwap)
+              side='call' if all(bullish) else 'put' if all(bearish) else None
+              return {'side':side,'price':price,'open':open_price,'sigma':sigma,'upper':upper,'lower':lower,'high':high,'low':low,'high_buffer':high_buffer,'low_buffer':low_buffer,'vwap':vwap,'bullish':bullish,'bearish':bearish}
+
+
+          def underlying_trail(bars, fill, side, now):
+              # Reference latest completed one-minute QQQ close at or before option fill.
+              # Only subsequent fully elapsed bars count; rebuild from broker timestamps each run.
+              completed=[b for b in bars if stamp(b['t'])+timedelta(minutes=1)<=now]
+              refs=[b for b in completed if stamp(b['t'])+timedelta(minutes=1)<=fill]
+              after=[b for b in completed if stamp(b['t'])>=fill]
+              if not refs or not after: return None
+              if (fill-(stamp(refs[-1]['t'])+timedelta(minutes=1))).total_seconds()>120: return None
+              if (now-(stamp(after[-1]['t'])+timedelta(minutes=1))).total_seconds()>150: return None
+              anchor=float(refs[-1]['c']); last=float(after[-1]['c']); d=1 if side=='call' else -1
+              move=d*(last-anchor)
+              best=max(0.0,max(d*(float(b['c'])-anchor) for b in after))
+              active=best>=anchor*TRAIL_ACTIVATION
+              return {'anchor':anchor,'last':last,'best':best,'move':move,'active':active,'exit':active and move<=best*(1-TRAIL_GIVEBACK)}
+
 
           def stats(orders):
               # One standard contract per entry; pair fully filled bot orders by symbol.
@@ -142,95 +208,148 @@ jobs:
                   v=totals[s]; report.append(f'| {s} | {len(v)} | ${sum(v):,.2f} |')
               report.append('Excludes unmatched, overnight, expired, manually closed and non-bot orders. Check Alpaca for authoritative account results.')
 
-          def submit(symbol, side, strategy, limit=None):
-              body={'symbol':symbol,'qty':'1','side':side,'type':'limit' if limit is not None else 'market','time_in_force':'day','position_intent':'buy_to_open' if side=='buy' else 'sell_to_close','client_order_id':PREFIX+strategy+'-'+uuid.uuid4().hex[:10]}
-              if limit is not None: body['limit_price']=f'{limit:.2f}'
+          def submit(symbol, side, strategy, limit=None, day=None):
+              # Stable entry ID: at most one submitted entry per trading day, even on retry.
+              cid=PREFIX+strategy+'-'+day if side=='buy' else PREFIX+'exit-'+uuid.uuid4().hex[:12]
+              order={'symbol':symbol,'qty':'1','side':side,'type':'limit' if limit is not None else 'market','time_in_force':'day','position_intent':'buy_to_open' if side=='buy' else 'sell_to_close','client_order_id':cid}
+              if limit is not None: order['limit_price']=f'{limit:.2f}'
               if not SEND:
-                  note(f'SCAN ONLY: would submit {side} {symbol} ({strategy}). No order sent.')
-                  return
-              o=api(PAPER,'/v2/orders',body=body)
-              note(f'PAPER {side.upper()} submitted: {symbol}; status={o["status"]}. Verify fill in Alpaca.')
+                  note(f'SCAN ONLY: would submit {side} {symbol} ({strategy}). No order sent.'); return
+              response=api(PAPER,'/v2/orders',body=order)
+              note(f'PAPER {side.upper()} submitted: {symbol}; status={response["status"]}. Verify actual fill in Alpaca.')
 
-          def main():
-              clock=api(PAPER,'/v2/clock'); now=stamp(clock['timestamp']).astimezone(NY)
-              start=now.replace(hour=9,minute=30,second=0,microsecond=0)
-              account=api(PAPER,'/v2/account')
-              pnl=float(account['equity'])-float(account['last_equity'])
-              note(f'Account equity: ${float(account["equity"]):,.2f}; daily account change: ${pnl:,.2f}')
-              note('Mode: '+('paper orders enabled' if SEND else 'scan only'))
+
+          def daily_orders(now):
               orders=api(PAPER,'/v2/orders',{'status':'all','limit':500,'after':now.replace(hour=0,minute=0,second=0,microsecond=0).isoformat()})
               if len(orders)>=500: raise RuntimeError('Order history may be incomplete; stopping.')
-              dashboard(orders)
+              return orders
+
+
+          def open_orders():
+              result=api(PAPER,'/v2/orders',{'status':'open','limit':500})
+              if len(result)>=500: raise RuntimeError('Open order history incomplete')
+              return result
+
+
+          def already_entered(orders):
+              return any(o['side']=='buy' and o.get('client_order_id','').startswith(PREFIX) for o in orders)
+
+
+          def entry_time_ok(now, opening, close):
+              mark=checkpoint(now)
+              deadline=min(opening+timedelta(hours=4,minutes=30),close-timedelta(hours=2))
+              # Intended signals 10:00, 10:10,...14:00; skip late runs, never chase old marks.
+              return opening+timedelta(minutes=30)<=mark<=deadline and now-mark<=timedelta(minutes=4)
+
+
+          def quote_choices(chain, price, budget, now):
+              if chain.get('next_page_token'): return []
+              choices=[]
+              for symbol,snapshot in chain.get('snapshots',{}).items():
+                  q=snapshot.get('latestQuote') or {}; bid=float(q.get('bp') or 0); ask=float(q.get('ap') or 0)
+                  if not math.isfinite(bid+ask) or bid<=0 or ask<bid or not q.get('t') or abs((now-stamp(q['t'])).total_seconds())>120: continue
+                  if (ask-bid)/((ask+bid)/2)>.12: continue
+                  # Five-cent price increments are valid for low-premium penny and non-penny contracts.
+                  limit=math.ceil(ask*20-1e-8)/20
+                  if limit<=0 or limit*100>budget: continue
+                  delta=abs(float((snapshot.get('greeks') or {}).get('delta') or 0))
+                  if not .25<=delta<=.65: continue
+                  try: strike=int(symbol[-8:])/1000
+                  except ValueError: continue
+                  choices.append((abs(strike-price),abs(delta-.50),symbol,limit,q['t']))
+              return sorted(choices)
+
+
+          def manage_position(p, owned, now, opening, close, pnl):
+              r=float(p['unrealized_plpc']); fill=stamp(owned['filled_at']).astimezone(NY)
+              note(f'Open position: {p["symbol"]}; option return {r:.1%}')
+              if fill.date()!=now.date() or now>=close-timedelta(minutes=15) or pnl<=-DAILY_LOSS or r<=HARD_OPTION_STOP:
+                  note('EXIT — overnight, session deadline, account loss limit or hard option stop.')
+                  submit(p['symbol'],'sell','exit'); return
+              if not owned['client_order_id'].startswith(PREFIX+STRATEGY+'-'):
+                  # Existing old strategy position must retain its prior fixed profit exit.
+                  if r>=.40 or now>=close-timedelta(minutes=30): submit(p['symbol'],'sell','exit')
+                  else: note('HOLD — managing a legacy position until its old target or exit.')
+                  return
+              sym=p['symbol']
+              if not re.fullmatch(r'QQQ\d{6}[CP]\d{8}',sym):
+                  note('Unrecognized option symbol; review Alpaca manually.'); return
+              side='call' if sym[-9]=='C' else 'put'
+              bars=stock_bars(opening,now.replace(second=0,microsecond=0),'1Min')
+              trail=underlying_trail(bars,fill,side,now)
+              if trail is None:
+                  note('Trailing calculation unavailable: missing fresh underlying bars. Hard stop/time exit still checked; review Alpaca.'); return
+              note(f'QQQ entry reference {trail["anchor"]:.2f}; latest {trail["last"]:.2f}; best favorable move {trail["best"]:.2f}; remaining move {trail["move"]:.2f}; trailing active {trail["active"]}')
+              if trail['exit']:
+                  note('EXIT — QQQ surrendered at least 50% of its best favorable move.'); submit(sym,'sell','exit')
+              else: note('HOLD — no fixed quick-profit target; discrete trailing and hard-risk checks only.')
+
+
+          def main():
+              if not HEADERS['APCA-API-KEY-ID'] or not HEADERS['APCA-API-SECRET-KEY']:
+                  raise RuntimeError('Set ALPACA_API_KEY and ALPACA_SECRET_KEY GitHub secrets.')
+              clock=api(PAPER,'/v2/clock'); now=stamp(clock['timestamp']).astimezone(NY)
+              account=api(PAPER,'/v2/account'); pnl=float(account['equity'])-float(account['last_equity'])
+              note(f'Paper equity ${float(account["equity"]):,.2f}; daily account change ${pnl:,.2f}; {now.isoformat()}')
+              note('Mode: '+('PAPER ORDERS ENABLED' if SEND else 'SCAN ONLY (no broker writes)'))
+              orders=daily_orders(now); dashboard(orders)
               if not clock['is_open']:
-                  note('Market closed. No orders. Check Alpaca for open exposure.'); return
-              close=stamp(clock['next_close']); mins=(close-now).total_seconds()/60
-              positions=api(PAPER,'/v2/positions'); pending=api(PAPER,'/v2/orders',{'status':'open','limit':500})
+                  note('Market closed. No orders. Verify positions in Alpaca.'); return
+              close=stamp(clock['next_close']).astimezone(NY)
+              opening=now.replace(hour=9,minute=30,second=0,microsecond=0)
+              positions=api(PAPER,'/v2/positions'); pending=open_orders()
               if pending:
                   if any(not o.get('client_order_id','').startswith(PREFIX) for o in pending):
-                      note('Non-bot open orders exist. No action; review Alpaca.'); return
+                      note('Non-bot open orders present; stopping to avoid interference.'); return
                   for o in pending:
-                      if o['side']=='buy' and (mins<=60 or pnl<=-DAILY_LOSS or (now-stamp(o['created_at'])).total_seconds()>=120):
-                          cancel_entry(o)
-                  note('Waiting for pending orders to settle. Verify any outstanding exits in Alpaca.'); return
+                      if o['side']=='buy' and ((now-stamp(o['created_at'])).total_seconds()>=120 or not entry_time_ok(now,opening,close) or pnl<=-DAILY_LOSS): cancel_entry(o)
+                  note('Pending order exists; check fills/cancellations in Alpaca.'); return
               if positions:
-                  if len(positions)!=1:
-                      note('Unexpected positions. No new trade; review Alpaca.'); return
+                  if len(positions)!=1: note('Multiple positions; manual review required.'); return
                   history=api(PAPER,'/v2/orders',{'status':'all','limit':500,'after':(now-timedelta(days=7)).isoformat()})
-                  p=positions[0]
-                  owned=bot_owned_position(p,history) if len(history)<500 else None
-                  if not owned:
-                      note('Unrecognized position. No new trade; review Alpaca.'); return
-                  r=float(p['unrealized_plpc']); note(f'Open bot position: {p["symbol"]}; return {r:.1%}')
-                  overnight=stamp(owned['filled_at']).astimezone(NY).date()!=now.date()
-                  if r<=-.20 or r>=.40 or pnl<=-DAILY_LOSS or mins<=30 or overnight:
-                      note('Exit signal: stop, target, daily loss, approaching close or overnight position.')
-                      submit(p['symbol'],'sell','exit')
-                  else: note('HOLD. Risk checked at each run, not continuously; no broker-hosted protective order.')
-                  return
+                  p=positions[0]; owned=bot_owned_position(p,history) if len(history)<500 else None
+                  if not owned: note('Unrecognized position; no automatic orders. Review Alpaca.'); return
+                  manage_position(p,owned,now,opening,close,pnl); return
               if account['trading_blocked'] or int(account.get('options_trading_level') or 0)<2:
-                  note('Account not eligible for long option orders.'); return
-              if pnl<=-DAILY_LOSS or mins<=60 or now<start+timedelta(minutes=20):
-                  note('Outside entry window or daily loss threshold reached.'); return
-              end=now.replace(second=0,microsecond=0)
-              data=api(DATA,'/v2/stocks/bars',{'symbols':'QQQ,SPY,IWM','timeframe':'1Min','start':start.isoformat(),'end':end.isoformat(),'feed':'iex','limit':10000})
-              if data.get('next_page_token'): raise RuntimeError('Incomplete bars')
-              candidates=[]
-              for sym in ('QQQ','SPY','IWM'):
-                  bars=sorted((b for b in data['bars'].get(sym,[]) if start<=stamp(b['t'])<end and b['v']>0),key=lambda b:stamp(b['t']))
-                  if len(bars)<20 or (now-stamp(bars[-1]['t'])).total_seconds()>150:
-                      note(f'{sym}: missing or stale bars'); continue
-                  candidates.extend(signals(bars,sym))
-              for _,strategy,side,_,_ in candidates: note(f'Signal: {strategy} {side.upper()}')
-              if not candidates: note('WAIT — no qualifying signal'); return
-              expiry=(now.date()+timedelta(days=1)).isoformat()
-              available=min(MAX_PREMIUM,DAILY_LOSS+pnl,float(account.get('options_buying_power') or 0),float(account['cash']))
-              for _,strategy,side,sym,price in sorted(candidates,reverse=True):
-                  chain=api(DATA,'/v1beta1/options/snapshots/'+sym,{'feed':'indicative','type':side,'expiration_date':expiry,'strike_price_gte':price*.99,'strike_price_lte':price*1.01,'limit':1000})
-                  if chain.get('next_page_token'): note('Incomplete chain, skipping'); continue
-                  choices=[]
-                  for contract,snapshot in chain.get('snapshots',{}).items():
-                      q=snapshot.get('latestQuote') or {}; bid=float(q.get('bp') or 0); ask=float(q.get('ap') or 0)
-                      if bid<=0 or ask<bid or not q.get('t') or abs((now-stamp(q['t'])).total_seconds())>120: continue
-                      if (ask-bid)/((ask+bid)/2)>.12: continue
-                      limit=math.ceil(ask*20-1e-8)/20  # conservative five-cent tick for low-priced contracts
-                      if limit*100>available or limit<=0: continue
-                      delta=abs(float((snapshot.get('greeks') or {}).get('delta') or 0))
-                      if not .25<=delta<=.65: continue
-                      choices.append((abs(delta-.45),contract,limit,q['t']))
-                  for _,contract,limit,quote_time in sorted(choices):
-                      details=api(PAPER,'/v2/options/contracts/'+contract)
-                      if not (details.get('tradable') and details.get('status')=='active' and details.get('root_symbol')==sym and details.get('expiration_date')==expiry and details.get('type')==side and str(details.get('size'))=='100' and float(details.get('multiplier') or 100)==100): continue
-                      note(f'Selected {contract}, {strategy}; indicative limit ${limit:.2f}, maximum premium ${limit*100:.2f}')
-                      fresh=api(PAPER,'/v2/clock'); t=stamp(fresh['timestamp'])
-                      if not fresh['is_open'] or (stamp(fresh['next_close'])-t).total_seconds()<=3600 or (t-now).total_seconds()>90 or abs((t-stamp(quote_time)).total_seconds())>120:
-                          note('Signal expired or entry window closed'); return
-                      if api(PAPER,'/v2/positions') or api(PAPER,'/v2/orders',{'status':'open','limit':500}):
-                          note('Exposure changed; stopping'); return
-                      fresh_a=api(PAPER,'/v2/account'); fresh_pnl=float(fresh_a['equity'])-float(fresh_a['last_equity'])
-                      if fresh_a['trading_blocked'] or limit*100>min(MAX_PREMIUM,DAILY_LOSS+fresh_pnl,float(fresh_a.get('options_buying_power') or 0),float(fresh_a['cash'])):
-                          note('Final risk check failed'); return
-                      submit(contract,'buy',strategy,limit); return
-              note('WAIT — no suitable next-calendar-day contract on indicative feed')
+                  note('Paper account not eligible for long options.'); return
+              if pnl<=-DAILY_LOSS or already_entered(orders):
+                  note('WAIT — account loss guard or one-entry-per-day rule reached.'); return
+              if not entry_time_ok(now,opening,close):
+                  note('WAIT — outside ten-minute entry checkpoint or time window.'); return
+              past, current, expiry=session_calendar(now)
+              if not current or current['open']!='09:30' or not expiry or len(past)!=LOOKBACK:
+                  note('WAIT — missing 20 full historical sessions or next trading day.'); return
+              mark=checkpoint(now)
+              prior=stock_bars(day_time(past[0]['date'],'09:30'),opening,'10Min')
+              current_bars=stock_bars(opening,mark,'1Min')
+              signal=calculate_signal(current_bars,prior,past,opening,mark)
+              if signal is None:
+                  note('WAIT — incomplete data; all 20 historical observations and current opening range required.'); return
+              note(f'Signal time {mark:%H:%M} ET | QQQ {signal["price"]:.2f} | VWAP {signal["vwap"]:.2f}')
+              note(f'Opening range {signal["low"]:.2f}–{signal["high"]:.2f}; buffered levels {signal["low_buffer"]:.2f}–{signal["high_buffer"]:.2f}')
+              note(f'20-session expected move {signal["sigma"]:.3%}; noise bands {signal["lower"]:.2f}–{signal["upper"]:.2f}')
+              note('Confirmations (range, noise band, VWAP): CALL '+str(signal['bullish'])+' / PUT '+str(signal['bearish']))
+              side=signal['side']; price=signal['price']
+              if not side: note('WAIT — no agreement among all three indicators.'); return
+              note(f'{side.upper()} SIGNAL; selecting next trading day expiration {expiry}')
+              budget=max(0,min(MAX_PREMIUM,DAILY_LOSS+pnl,float(account.get('options_buying_power') or 0),float(account['cash'])))
+              if budget<=0: note('WAIT — no permitted paper premium.'); return
+              chain=api(DATA,'/v1beta1/options/snapshots/QQQ',{'feed':'indicative','type':side,'expiration_date':expiry,'strike_price_gte':round(price*.99,2),'strike_price_lte':round(price*1.01,2),'limit':1000})
+              for _,__,contract,limit,quote_time in quote_choices(chain,price,budget,now):
+                  details=api(PAPER,'/v2/options/contracts/'+contract)
+                  if not (details.get('tradable') and details.get('status')=='active' and details.get('root_symbol')=='QQQ' and details.get('expiration_date')==expiry and details.get('type')==side and str(details.get('size'))=='100' and float(details.get('multiplier') or 100)==100): continue
+                  fresh=api(PAPER,'/v2/clock'); t=stamp(fresh['timestamp']).astimezone(NY)
+                  if not fresh['is_open'] or not entry_time_ok(t,opening,stamp(fresh['next_close'])) or checkpoint(t)!=mark or (t-now).total_seconds()>90 or abs((t-stamp(quote_time)).total_seconds())>120:
+                      note('Signal/quote expired or entry window closed.'); return
+                  if api(PAPER,'/v2/positions') or open_orders() or already_entered(daily_orders(t)):
+                      note('Exposure/order history changed; no trade.'); return
+                  a=api(PAPER,'/v2/account'); fresh_pnl=float(a['equity'])-float(a['last_equity'])
+                  if a['trading_blocked'] or int(a.get('options_trading_level') or 0)<2 or limit*100>min(MAX_PREMIUM,DAILY_LOSS+fresh_pnl,float(a.get('options_buying_power') or 0),float(a['cash'])):
+                      note('Final paper risk check failed.'); return
+                  note(f'Selected {contract}; indicative limit ${limit:.2f}; max premium ${limit*100:.2f} for 1 contract.')
+                  submit(contract,'buy',STRATEGY,limit,now.date().isoformat()); return
+              note('WAIT — no near-money next-session option met quote, delta and $200 premium constraints.')
+
 
           if __name__=='__main__':
               try: main()
@@ -238,5 +357,5 @@ jobs:
                   note('ERROR: '+str(exc)); raise
               finally:
                   with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
-                      f.write('# Alpaca options paper test\n\n'+'\n\n'.join(report[:3])+'\n\n'+'\n'.join(report[3:])+'\n')
+                      f.write('# QQQ Noise Band — Alpaca Paper\n\n'+'\n\n'.join(report[:3])+'\n\n'+'\n'.join(report[3:])+'\n')
           PYCODE
