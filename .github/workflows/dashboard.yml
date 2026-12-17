@@ -20,7 +20,7 @@ jobs:
           SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: |
           python3 - <<'PYCODE'
-          import os, json, html
+          import os, json, html, math
           from collections import defaultdict, deque
           from datetime import datetime, timedelta, timezone
           from zoneinfo import ZoneInfo
@@ -29,10 +29,13 @@ jobs:
 
           PAPER = 'https://paper-api.alpaca.markets'
           NY = ZoneInfo('America/New_York')
-          STRATEGIES = ('QQQ-breakout','QQQ-trend','SPY-trend','SPY-reversal','IWM-breakout')
+          DATA = 'https://data.alpaca.markets'
+          LOOKBACK = 20
+          RANGE_BUFFER = .001
+          STRATEGIES = ('QQQ-breakout','QQQ-trend','SPY-trend','SPY-reversal','IWM-breakout','QQQ-noise-band')
 
-          def api(path, params=None):
-              url = PAPER + path + ('?' + urlencode(params) if params else '')
+          def api(path, params=None, base=PAPER):
+              url = base + path + ('?' + urlencode(params) if params else '')
               headers = {'APCA-API-KEY-ID': os.environ['API_KEY'], 'APCA-API-SECRET-KEY': os.environ['SECRET_KEY']}
               with urlopen(Request(url, headers=headers, method='GET'), timeout=15) as response:
                   return json.load(response)
@@ -81,6 +84,107 @@ jobs:
               color='#45e2a0' if values[-1]>=values[0] else '#ff777e'
               return f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="Intraday account equity chart"><polygon points="{area}" fill="{color}" opacity=".10"/><polyline points="{line}" stroke="{color}" stroke-width="2.5" fill="none"/></svg><div class="muted">Range: {money(lo)} – {money(hi)} · Entire paper account</div>'
 
+          def day_time(day, hhmm):
+              return datetime.fromisoformat(f'{day}T{hhmm}:00').replace(tzinfo=NY)
+
+
+          def session_calendar(now):
+              rows = api('/v2/calendar', {'start': (now.date()-timedelta(days=60)).isoformat(), 'end': (now.date()+timedelta(days=14)).isoformat()})
+              today = now.date().isoformat()
+              rows = sorted(rows, key=lambda r:r['date'])
+              past = [r for r in rows if r['date'] < today and r['open']=='09:30' and r['close']=='16:00'][-LOOKBACK:]
+              current = next((r for r in rows if r['date']==today), None)
+              next_day = next((r['date'] for r in rows if r['date']>today), None)
+              return past, current, next_day
+
+
+          def stock_bars(start, end, timeframe):
+              params = {'symbols':'QQQ','timeframe':timeframe,'start':start.isoformat(),'end':end.isoformat(),'feed':'iex','adjustment':'split','limit':10000}
+              out = []
+              seen = set()
+              for _ in range(8):
+                  page = api('/v2/stocks/bars',params,base=DATA)
+                  out.extend(page.get('bars',{}).get('QQQ',[]))
+                  token = page.get('next_page_token')
+                  if not token:
+                      return sorted({b['t']:b for b in out if b.get('v',0)>0}.values(),key=lambda b:stamp(b['t']))
+                  if token in seen: raise RuntimeError('Repeated bar page')
+                  seen.add(token); params['page_token']=token
+              raise RuntimeError('Historical bars incomplete')
+
+
+          def rows_between(bars, start, end):
+              return [b for b in bars if start <= stamp(b['t']) < end]
+
+
+          def checkpoint(now):
+              return now.replace(minute=(now.minute//10)*10,second=0,microsecond=0)
+
+
+          def calculate_signal(today_bars, past_bars, sessions, opening, mark):
+              """Use only completed bars as of mark. 20 prior full regular sessions, same ten-minute clock slot."""
+              minutes=int((mark-opening).total_seconds()/60)
+              today=rows_between(today_bars,opening,mark)
+              opening_range=rows_between(today,opening,opening+timedelta(minutes=15))
+              if (minutes<30 or minutes%10 or len(today)<math.ceil(minutes*.85) or len(opening_range)<13
+                      or not today or stamp(today[0]['t'])!=opening or stamp(today[-1]['t'])!=mark-timedelta(minutes=1)):
+                  return None
+              if len(sessions)!=LOOKBACK: return None
+              prior_by_time={stamp(b['t']):b for b in past_bars}
+              changes=[]
+              for session in sessions:
+                  first=day_time(session['date'],session['open'])
+                  target=first+timedelta(minutes=minutes-10)
+                  # A 10-minute bar represents [timestamp, timestamp+10 min). No lookahead.
+                  a=prior_by_time.get(first); b=prior_by_time.get(target)
+                  if not a or not b or float(a['o'])<=0 or float(b['c'])<=0: return None
+                  changes.append(abs(float(b['c'])/float(a['o'])-1))
+              sigma=sum(changes)/LOOKBACK
+              open_price=float(today[0]['o'])
+              if sigma<=0 or sigma>=.25 or open_price<=0: return None
+              upper=open_price*(1+sigma); lower=open_price*(1-sigma)
+              high=max(float(b['h']) for b in opening_range); low=min(float(b['l']) for b in opening_range)
+              high_buffer=high*(1+RANGE_BUFFER); low_buffer=low*(1-RANGE_BUFFER)
+              vol=sum(float(b['v']) for b in today)
+              if vol<=0:return None
+              vwap=sum(float(b.get('vw') or b['c'])*float(b['v']) for b in today)/vol
+              price=float(today[-1]['c'])
+              bullish=(price>high_buffer,price>upper,price>vwap)
+              bearish=(price<low_buffer,price<lower,price<vwap)
+              side='call' if all(bullish) else 'put' if all(bearish) else None
+              return {'side':side,'price':price,'open':open_price,'sigma':sigma,'upper':upper,'lower':lower,'high':high,'low':low,'high_buffer':high_buffer,'low_buffer':low_buffer,'vwap':vwap,'bullish':bullish,'bearish':bearish}
+
+
+
+          # Read-only QQQ replay appended to the existing artifact. The permanent site
+          # reads its original five-card layout and equity chart, not this extra panel.
+          def replay_panel(now, orders):
+              try:
+                  past, current, _=session_calendar(now)
+                  if not current or len(past)!=LOOKBACK:return '<p class="muted">Replay unavailable on this date.</p>'
+                  opening=day_time(current['date'],current['open']); end=min(now.replace(second=0,microsecond=0),day_time(current['date'],current['close']))
+                  if end<=opening:return '<p class="muted">Waiting for today’s market data.</p>'
+                  prior=stock_bars(day_time(past[0]['date'],'09:30'),opening,'10Min')
+                  bars=stock_bars(opening,end,'1Min')
+                  if not bars:return '<p class="muted">No QQQ bars yet.</p>'
+                  entries=[]; signals=[]; mark=opening+timedelta(minutes=30)
+                  while mark<=end:
+                      s=calculate_signal(bars,prior,past,opening,mark)
+                      if s:signals.append([mark.strftime('%H:%M'),s['upper'],s['lower'],s['vwap'],s['high_buffer'],s['low_buffer'],(s['side'] or 'WAIT') if mark<=min(opening+timedelta(hours=4,minutes=30),day_time(current['date'],current['close'])-timedelta(hours=2)) else 'ENTRY CLOSED'])
+                      mark+=timedelta(minutes=10)
+                  for o in orders:
+                      if o.get('status')!='filled' or not o.get('filled_at') or not o.get('client_order_id','').startswith('optbot-') or not o['symbol'].startswith('QQQ'):continue
+                      t=stamp(o['filled_at']).astimezone(NY)
+                      if t.date()==now.date():entries.append([t.strftime('%H:%M'),o['side'],float(o['filled_avg_price'])])
+                  points=[[stamp(b['t']).astimezone(NY).strftime('%H:%M'),float(b['c'])] for b in bars]
+                  payload=json.dumps({'points':points,'signals':signals,'fills':entries},allow_nan=False).replace('<','\\u003c')
+                  return '<div class="panel"><p class="muted">QQQ one-minute closes; reconstructed ten-minute noise bands, VWAP and buffered opening range. Actual QQQ option bot fills marked. Replay is not a backtest or execution record.</p><div id="replay-label" class="muted"></div><svg id="replay-chart" viewBox="0 0 720 270" role="img" aria-label="QQQ intraday signal replay"></svg><input id="replay-slider" aria-label="Replay time" type="range" min="1" max="'+str(len(points))+'" value="'+str(len(points))+'" style="width:100%"><div class="muted">White: QQQ · Purple: noise bands · Gold: VWAP · Blue: opening range plus buffer · Green/red: filled option buys/sells</div></div><script id="replay-data" type="application/json">'+payload+'</script>'+REPLAY_JS
+              except Exception:
+                  return '<p class="muted">QQQ replay could not load. Account metrics remain available.</p>'
+
+          REPLAY_JS='''<script>(()=>{const data=JSON.parse(document.getElementById('replay-data').textContent),svg=document.getElementById('replay-chart'),slider=document.getElementById('replay-slider'),label=document.getElementById('replay-label'),ns='http://www.w3.org/2000/svg';function el(tag,attrs){const n=document.createElementNS(ns,tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);svg.append(n);return n}function render(){const p=data.points.slice(0,Number(slider.value)),end=p.at(-1)[0],signals=data.signals.filter(s=>s[0]<=end),latest=signals.at(-1),values=p.map(a=>a[1]).concat(signals.flatMap(s=>s.slice(1,6))),lo=Math.min(...values),hi=Math.max(...values),span=Math.max(.01,hi-lo),start=data.points[0][0];const mins=t=>Number(t.slice(0,2))*60+Number(t.slice(3));const width=Math.max(1,mins(data.points.at(-1)[0])-mins(start));const x=t=>35+650*(mins(t)-mins(start))/width,y=v=>12+219*(hi-v)/span;svg.replaceChildren();for(let i=0;i<5;i++){let val=lo+span*i/4;let line=el('line',{x1:35,x2:685,y1:y(val),y2:y(val),stroke:'#334155','stroke-dasharray':'4 5'});el('text',{x:2,y:y(val)+4,fill:'#94a6bd','font-size':10}).textContent=val.toFixed(1)}function poly(arr,color,dash){if(arr.length)el('polyline',{points:arr.map(a=>x(a[0])+','+y(a[1])).join(' '),fill:'none',stroke:color,'stroke-width':2,'stroke-dasharray':dash||''})}poly(p,'#eaf1ff');for(const [idx,color,dash] of [[1,'#a78bfa'],[2,'#a78bfa'],[3,'#f2b94b'],[4,'#60a5fa','4 4'],[5,'#60a5fa','4 4']])poly(signals.map(s=>[s[0],s[idx]]),color,dash);for(const f of data.fills.filter(f=>f[0]<=end)){const nearest=p.reduce((a,b)=>Math.abs(mins(b[0])-mins(f[0]))<Math.abs(mins(a[0])-mins(f[0]))?b:a);const c=el('circle',{cx:x(nearest[0]),cy:y(nearest[1]),r:5,fill:f[1]==='buy'?'#45e2a0':'#ff777e'});const title=document.createElementNS(ns,'title');title.textContent=f[0]+' '+f[1]+' option premium $'+f[2].toFixed(2);c.append(title)}label.textContent=end+' ET · QQQ $'+p.at(-1)[1].toFixed(2)+(latest?' · Last reconstructed entry check: '+latest[6].toUpperCase():' · Waiting for first check')};slider.addEventListener('input',render);render()})();</script>'''
+
+
           def main():
               now=datetime.now(NY); start=(now-timedelta(days=30)).replace(hour=0,minute=0,second=0,microsecond=0)
               account=api('/v2/account'); clock=api('/v2/clock'); positions=api('/v2/positions')
@@ -104,7 +208,14 @@ jobs:
               for s in STRATEGIES:
                   v=by[s]; r=f'{sum(x>0 for x in v)/len(v):.0%}' if v else '—'; p=sum(v)
                   md.append(f'| {s} | {len(v)} | {r} | {money(p)} |')
-                  cards.append(f'<section class="strategy"><div class="label">{esc(s.upper())}</div><strong class="{tone(p)}">{money(p)}</strong><div class="muted">{len(v)} trades · {r} win rate</div></section>')
+              # Exactly five cards for compatibility with the permanent site parser.
+              for label, names in [('QQQ-noise-band',('QQQ-noise-band',)),('QQQ-breakout',('QQQ-breakout',)),('QQQ-trend',('QQQ-trend',)),('SPY-trend',('SPY-trend',)),('Other legacy',('SPY-reversal','IWM-breakout'))]:
+                  v=[x for name in names for x in by[name]]; r=f'{sum(x>0 for x in v)/len(v):.0%}' if v else '—'; p=sum(v)
+                  cards.append(f'<section class="strategy"><div class="label">{esc(label.upper())}</div><strong class="{tone(p)}">{money(p)}</strong><div class="muted">{len(v)} trades · {r} win rate</div></section>')
+              ranked=[(sum(by[s]),s) for s in STRATEGIES if by[s]]
+              best=max(ranked) if ranked else None
+              warn+=' Best strategy by matched gross P/L: '+(best[1]+' ('+money(best[0])+')' if best else 'none yet')+'. Other legacy combines SPY-reversal and IWM-breakout.'
+              md.append('Best strategy by matched gross P/L: '+(best[1]+' ('+money(best[0])+')' if best else 'None yet'))
               md+=['','### Open positions (all assets)','| Symbol | Quantity | Unrealized P/L |','|---|---:|---:|']
               posrows=[]
               for p in positions:
@@ -124,6 +235,7 @@ jobs:
               tiles=''.join(f'<section><div class="label">{a}</div><strong class="{c}">{b}</strong></section>' for a,b,c in stats)
               css='''*{box-sizing:border-box}body{margin:0;background:#0b101b;color:#eaf1ff;font:15px system-ui,sans-serif}main{max-width:1050px;margin:auto;padding:22px}header{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}h1{font-size:26px;margin:0}h2{font-size:17px;margin:24px 0 10px}.badge{border:1px solid #365548;background:#122c26;color:#92e9c2;padding:8px 12px;border-radius:20px}.muted,.label{color:#a3b2cc;font-size:12px}.label{font-weight:650;letter-spacing:.06em;margin-bottom:9px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-top:18px}section,.panel{background:#141e30;border:1px solid #27364c;border-radius:12px;padding:15px;min-width:0}strong{display:block;font-size:clamp(18px,3vw,26px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.pos{color:#45e2a0}.neg{color:#ff777e}.strategy{border-left:3px solid #8264da}.strategy .muted{margin-top:7px}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:13px;white-space:nowrap}td,th{padding:10px;border-bottom:1px solid #27364c}th{color:#a3b2cc}svg{width:100%;height:auto}.note{font-size:12px;color:#a3b2cc;line-height:1.6}'''
               doc=f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Options Paper Dashboard</title><style>{css}</style></head><body><main><header><div><h1>Options Paper Dashboard</h1><p class="muted">Updated {now:%b %d, %Y · %I:%M %p ET} · 30-day bot metrics</p></div><span class="badge">PAPER · READ ONLY · {"MARKET OPEN" if clock["is_open"] else "MARKET CLOSED"}</span></header><div class="grid">{tiles}</div><h2>Strategy performance</h2><div class="grid">{"".join(cards)}</div><h2>Account equity · today</h2><div class="panel">{chart(values)}</div><h2>Open positions · all assets</h2><div class="panel scroll"><table><thead><tr><th>Symbol</th><th>Qty</th><th>Unrealized P/L</th></tr></thead><tbody>{"".join(posrows) or "<tr><td colspan=3>No open positions</td></tr>"}</tbody></table></div><h2>Recent matched options trades</h2><div class="panel scroll"><table><thead><tr><th>Closed ET</th><th>Strategy</th><th>Contract</th><th>Gross P/L</th></tr></thead><tbody>{"".join(rows) or "<tr><td colspan=4>No matched trades yet</td></tr>"}</tbody></table></div><p class="note">{esc(warn)} Unmatched bot fills/entries: {unmatched}. Snapshot only; select the latest successful dashboard run for updated data. No API credentials in this report.</p></main></body></html>'
+              doc=doc.replace('</main></body></html>', '<h2>QQQ session replay</h2>'+replay_panel(now,orders)+'</main></body></html>')
               with open('dashboard.html','w') as f: f.write(doc)
               print('Read-only dashboard generated.')
 
