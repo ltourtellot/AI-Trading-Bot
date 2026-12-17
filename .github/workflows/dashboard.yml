@@ -1,0 +1,131 @@
+name: Options Dashboard
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Generate read-only dashboard
+        env:
+          API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          python3 - <<'PYCODE'
+          import os, json, html
+          from collections import defaultdict, deque
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+
+          PAPER = 'https://paper-api.alpaca.markets'
+          NY = ZoneInfo('America/New_York')
+          STRATEGIES = ('QQQ-breakout','QQQ-trend','SPY-trend','SPY-reversal','IWM-breakout')
+
+          def api(path, params=None):
+              url = PAPER + path + ('?' + urlencode(params) if params else '')
+              headers = {'APCA-API-KEY-ID': os.environ['API_KEY'], 'APCA-API-SECRET-KEY': os.environ['SECRET_KEY']}
+              with urlopen(Request(url, headers=headers, method='GET'), timeout=15) as response:
+                  return json.load(response)
+
+          def stamp(s):
+              return datetime.fromisoformat(s.replace('Z','+00:00')).astimezone(NY)
+
+          def money(n):
+              return f'${n:,.2f}' if n >= 0 else f'-${abs(n):,.2f}'
+
+          def esc(s):
+              return html.escape(str(s), quote=True)
+
+          def match(orders):
+              queues = defaultdict(deque)
+              trades = []
+              unmatched = 0
+              for o in sorted((o for o in orders if o.get('filled_at') and float(o.get('filled_qty') or 0)>0), key=lambda o: stamp(o['filled_at'])):
+                  cid = o.get('client_order_id','')
+                  if o.get('asset_class') != 'us_option': continue
+                  sym = o['symbol']; key = (sym, stamp(o['filled_at']).date())
+                  if not cid.startswith('optbot-'):
+                      # Mixed manual/bot orders on a contract make attribution unreliable.
+                      if queues[key]: unmatched += len(queues[key]); queues[key].clear()
+                      continue
+                  if o.get('status') != 'filled' or float(o['filled_qty']) != 1 or not o.get('filled_avg_price'):
+                      unmatched += 1; queues[key].clear(); continue
+                  price = float(o['filled_avg_price'])
+                  if o['side']=='buy':
+                      strategy = next((s for s in STRATEGIES if cid.startswith('optbot-'+s+'-')),None)
+                      if strategy: queues[key].append((strategy,price))
+                      else: unmatched += 1
+                  elif o['side']=='sell':
+                      if not queues[key]: unmatched += 1; continue
+                      strategy, entry = queues[key].popleft()
+                      trades.append((stamp(o['filled_at']),strategy,sym,round((price-entry)*100,2)))
+              unmatched += sum(len(q) for q in queues.values())
+              return trades,unmatched
+
+          def chart(values):
+              if len(values)<2: return '<p class="muted">No intraday chart data available.</p>'
+              w,h=720,180; lo=min(values); hi=max(values); span=max(hi-lo,0.01)
+              pts=[(12+(w-24)*i/(len(values)-1),12+(h-24)*(hi-v)/span) for i,v in enumerate(values)]
+              line=' '.join(f'{x:.1f},{y:.1f}' for x,y in pts)
+              area=f'12,{h-12} '+line+f' {w-12},{h-12}'
+              color='#45e2a0' if values[-1]>=values[0] else '#ff777e'
+              return f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="Intraday account equity chart"><polygon points="{area}" fill="{color}" opacity=".10"/><polyline points="{line}" stroke="{color}" stroke-width="2.5" fill="none"/></svg><div class="muted">Range: {money(lo)} – {money(hi)} · Entire paper account</div>'
+
+          def main():
+              now=datetime.now(NY); start=(now-timedelta(days=30)).replace(hour=0,minute=0,second=0,microsecond=0)
+              account=api('/v2/account'); clock=api('/v2/clock'); positions=api('/v2/positions')
+              orders=api('/v2/orders',{'status':'all','limit':500,'after':start.isoformat(),'direction':'asc'})
+              truncated=len(orders)>=500
+              trades,unmatched=match(orders)
+              wins=sum(t[3]>0 for t in trades); losses=sum(t[3]<0 for t in trades); total=sum(t[3] for t in trades)
+              rate=f'{wins/len(trades):.1%}' if trades else '—'
+              equity=float(account['equity']); change=equity-float(account['last_equity'])
+              by=defaultdict(list)
+              for _,s,_,p in trades: by[s].append(p)
+              try:
+                  history=api('/v2/account/portfolio/history',{'period':'1D','timeframe':'5Min'})
+                  values=[float(v) for v in history.get('equity',[]) if v is not None and float(v)>0]
+              except Exception: values=[]
+              warn='Matched, same-day, one-contract optbot fills only; gross before fees. Excludes manual exits, expiration and overnight trades. Not total account P/L.'
+              if truncated: warn+=' WARNING: 500-order limit reached; results are incomplete.'
+              md=['# Options dashboard',f'Updated {now:%Y-%m-%d %I:%M %p ET} · Paper account · Read only',f'**Account equity:** {money(equity)} | **Daily account P/L:** {money(change)}',f'**Matched options trades (past 30 days):** {len(trades)} | **Win rate:** {rate} | **Wins / losses:** {wins} / {losses}',f'**Matched gross realized P/L:** {money(total)} | **Unmatched bot fills/entries:** {unmatched}',warn,'','| Strategy | Trades | Win rate | Gross P/L |','|---|---:|---:|---:|']
+              cards=[]
+              def tone(n): return 'pos' if n>0 else 'neg' if n<0 else ''
+              for s in STRATEGIES:
+                  v=by[s]; r=f'{sum(x>0 for x in v)/len(v):.0%}' if v else '—'; p=sum(v)
+                  md.append(f'| {s} | {len(v)} | {r} | {money(p)} |')
+                  cards.append(f'<section class="strategy"><div class="label">{esc(s.upper())}</div><strong class="{tone(p)}">{money(p)}</strong><div class="muted">{len(v)} trades · {r} win rate</div></section>')
+              md+=['','### Open positions (all assets)','| Symbol | Quantity | Unrealized P/L |','|---|---:|---:|']
+              posrows=[]
+              for p in positions:
+                  pl=float(p.get('unrealized_pl') or 0); sym=esc(p['symbol']); qty=esc(p['qty'])
+                  posrows.append(f'<tr><td>{sym}</td><td>{qty}</td><td class="{tone(pl)}">{money(pl)}</td></tr>')
+                  md.append(f'| {p["symbol"]} | {p["qty"]} | {money(pl)} |')
+              if not positions: md.append('| None | — | — |')
+              md+=['','### Recent matched options trades','| Closed (ET) | Strategy | Contract | Gross P/L |','|---|---|---|---:|']
+              rows=[]
+              for t,s,sym,p in reversed(trades[-20:]):
+                  rows.append(f'<tr><td>{t:%m/%d %H:%M}</td><td>{esc(s)}</td><td>{esc(sym)}</td><td class="{tone(p)}">{money(p)}</td></tr>')
+                  md.append(f'| {t:%m/%d %H:%M} | {s} | {sym} | {money(p)} |')
+              if not rows: md.append('| None yet | — | — | — |')
+              md+=['','Download the **options-dashboard** artifact below for the graphical snapshot. Refresh by running this read-only workflow again.']
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write('\n'.join(md)+'\n')
+              stats=[('ACCOUNT EQUITY',money(equity),''),('DAILY ACCOUNT P/L',money(change),tone(change)),('BOT GROSS REALIZED P/L',money(total),tone(total)),('MATCHED TRADES',str(len(trades)),''),('WIN RATE',rate,''),('WINS / LOSSES',f'{wins} / {losses}','')]
+              tiles=''.join(f'<section><div class="label">{a}</div><strong class="{c}">{b}</strong></section>' for a,b,c in stats)
+              css='''*{box-sizing:border-box}body{margin:0;background:#0b101b;color:#eaf1ff;font:15px system-ui,sans-serif}main{max-width:1050px;margin:auto;padding:22px}header{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}h1{font-size:26px;margin:0}h2{font-size:17px;margin:24px 0 10px}.badge{border:1px solid #365548;background:#122c26;color:#92e9c2;padding:8px 12px;border-radius:20px}.muted,.label{color:#a3b2cc;font-size:12px}.label{font-weight:650;letter-spacing:.06em;margin-bottom:9px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-top:18px}section,.panel{background:#141e30;border:1px solid #27364c;border-radius:12px;padding:15px;min-width:0}strong{display:block;font-size:clamp(18px,3vw,26px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.pos{color:#45e2a0}.neg{color:#ff777e}.strategy{border-left:3px solid #8264da}.strategy .muted{margin-top:7px}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:13px;white-space:nowrap}td,th{padding:10px;border-bottom:1px solid #27364c}th{color:#a3b2cc}svg{width:100%;height:auto}.note{font-size:12px;color:#a3b2cc;line-height:1.6}'''
+              doc=f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Options Paper Dashboard</title><style>{css}</style></head><body><main><header><div><h1>Options Paper Dashboard</h1><p class="muted">Updated {now:%b %d, %Y · %I:%M %p ET} · 30-day bot metrics</p></div><span class="badge">PAPER · READ ONLY · {"MARKET OPEN" if clock["is_open"] else "MARKET CLOSED"}</span></header><div class="grid">{tiles}</div><h2>Strategy performance</h2><div class="grid">{"".join(cards)}</div><h2>Account equity · today</h2><div class="panel">{chart(values)}</div><h2>Open positions · all assets</h2><div class="panel scroll"><table><thead><tr><th>Symbol</th><th>Qty</th><th>Unrealized P/L</th></tr></thead><tbody>{"".join(posrows) or "<tr><td colspan=3>No open positions</td></tr>"}</tbody></table></div><h2>Recent matched options trades</h2><div class="panel scroll"><table><thead><tr><th>Closed ET</th><th>Strategy</th><th>Contract</th><th>Gross P/L</th></tr></thead><tbody>{"".join(rows) or "<tr><td colspan=4>No matched trades yet</td></tr>"}</tbody></table></div><p class="note">{esc(warn)} Unmatched bot fills/entries: {unmatched}. Snapshot only; refresh by rerunning the dashboard workflow. No API credentials in this report.</p></main></body></html>'
+              with open('dashboard.html','w') as f: f.write(doc)
+              print('Read-only dashboard generated.')
+
+          if __name__=='__main__': main()
+          PYCODE
+      - name: Save private dashboard snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: options-dashboard
+          path: dashboard.html
+          retention-days: 7
+          if-no-files-found: error
